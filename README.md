@@ -42,8 +42,8 @@ powershell -ExecutionPolicy Bypass -File .\test-cleanup.ps1
 
 ## Build the exe
 
-The exe isn't in the repo. It only starts the script, so rebuild it only if `launcher.cs` changes:
+The exe isn't in the repo. It only starts the script, so rebuild it only if `launcher.cs` or `icon.ico` changes:
 
 ```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /win32manifest:launcher.manifest "/out:Disk Cleanup.exe" launcher.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /win32manifest:launcher.manifest /win32icon:icon.ico "/out:Disk Cleanup.exe" launcher.cs
 ```
