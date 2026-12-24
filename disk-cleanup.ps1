@@ -9,7 +9,8 @@
 
   What it looks for:
     - Caches and temp files (Windows, NVIDIA, browsers, Discord, Spotify, npm, pip, old installers)
-    - Downloads: disk images, old installers, archives you already extracted, big files untouched for months
+    - Downloads, other drives, USB sticks and phones: disk images, old installers, archives you already
+      extracted, big files untouched for months. On a phone, every file over -MinMB is listed.
     - Abandoned Steam downloads, the Recycle Bin, the hibernation file
     - Services pointing at programs that no longer exist
     - Programs on the "unwanted" list below
@@ -17,7 +18,9 @@
   Safety:
     - Nothing is deleted without a "y".
     - Type an item's number in the list to see what deleting it would do.
-    - Files from Downloads go to the Recycle Bin (you're offered to empty it at the end).
+    - Files from Downloads and other drives go to the Recycle Bin (you're offered to empty it at the end).
+    - USB sticks have no Recycle Bin, so files there are deleted for good. The list says so.
+    - Phone files are copied to this PC and checked before they're deleted from the phone.
     - Cache folders are emptied, not removed. Files in use are skipped.
     - If an app owning a cache is open, it asks before closing it.
 #>
@@ -34,6 +37,9 @@ param(
 
 # Programs to offer for uninstall (matched against name or publisher). Edit as you like.
 $UnwantedApps = @('^Nero ', 'Nero AG', 'Eternity Backup', '^Java 8', 'Dropbox Redeem Launcher', 'AiPPT', '^Bonjour$')
+
+# Folders on other drives that belong to Windows, programs or games. Edit as you like.
+$SkipFolders = '^(Windows|Program Files.*|ProgramData|WindowsApps|SteamLibrary|steamapps|Epic Games|XboxGames|CurseForge|AppData|Portable.*|node_modules|Recovery|System Volume Information|\$.*|\..*)$'
 
 $ErrorActionPreference = 'SilentlyContinue'
 $options = @{} + $PSBoundParameters   # reused when going back to the drive question
@@ -71,6 +77,8 @@ function Show-WhatHappens($f) {
         'clear'      { '  - Everything inside the folders below is deleted for good, not sent to the Recycle Bin.'; '  - The folders stay, and files in use are skipped.' }
         'remove'     { '  - The folder below is deleted for good, not sent to the Recycle Bin.' }
         'recycle'    { '  - The file below goes to the Recycle Bin, so you can restore it.'; '  - The space is only freed once the bin is emptied.' }
+        'erase'      { '  - The file below is deleted for good, not sent to the Recycle Bin.' }
+        'phone'      { '  - The file is copied to a folder on this PC and checked, then deleted from the phone.'; "  - If the copy isn't complete, the file stays on the phone." }
         'recyclebin' { "  - Everything in the Recycle Bin on $($f.Extra): is gone for good. Biggest items:"
                        $rbItems | Where-Object { $_.Path.Substring(0, 1) -eq $f.Extra } | Sort-Object Size -Descending | Select-Object -First 5 | ForEach-Object { "      $($_.Name) ($(Format-Size $_.Size))" } }
         'hibernate'  { '  - Windows turns hibernation off and removes the file. Your own files are not touched.' }
@@ -85,31 +93,106 @@ function Show-WhatHappens($f) {
         if (Test-Path -LiteralPath $p -PathType Leaf) { "      $p" } else { "      $p ($count files, $(Format-Size (Get-Bytes @($p))))" }
     }
 }
+function Get-Reason([string]$name, [double]$bytes, [datetime]$modified, [string]$folder) {
+    $age = ((Get-Date) - $modified).Days
+    $ext = [IO.Path]::GetExtension($name).ToLower()
+    if ($ext -in '.iso', '.img') { return "Disk image, $age days old" }
+    if ($ext -in '.exe', '.msi', '.msix', '.apk') { if ($age -ge $InstallerAgeDays) { return "Installer, $age days old" } }
+    elseif ($ext -in '.zip', '.rar', '.7z', '.gz', '.tgz', '.tar') {
+        $base = [IO.Path]::GetFileNameWithoutExtension($name) -replace '\.tar$', ''
+        if ($folder -and (Test-Path -LiteralPath (Join-Path $folder $base) -PathType Container)) { return "Archive already extracted to '$base'" }
+        if ($age -ge $ArchiveAgeDays) { return "Archive, $age days old" }
+    }
+    if ($bytes -ge $BigFileMB * 1MB -and $age -ge $BigFileAgeDays) { "Big file not changed in $age days" }
+}
+function Get-UserFiles([IO.DirectoryInfo]$folder, [bool]$top = $true) {
+    try { $files = $folder.GetFiles(); $subs = $folder.GetDirectories() } catch { return }
+    # .dll files or an uninstaller mean an installed program, and .git means a code project
+    if (-not $top -and (($files | Where-Object { $_.Extension -eq '.dll' -or $_.Name -like 'unins*.exe' }) -or $subs.Name -contains '.git')) { return }
+    $files | Where-Object { $_.Length -ge $MinMB * 1MB }
+    foreach ($sub in $subs) {
+        if ($sub.Name -notmatch $SkipFolders -and -not ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Get-UserFiles $sub $false }
+    }
+}
+function Get-PhoneFiles($folder, [string]$path) {
+    Write-Progress -Activity 'Reading the phone' -Status "$path"
+    foreach ($item in $folder.Items()) {
+        if ($item.IsFolder) {
+            if ($item.Name -notmatch '^(Android$|\.)') { Get-PhoneFiles $item.GetFolder "$path$($item.Name)\" }
+            continue
+        }
+        $bytes = [double]$item.ExtendedProperty('System.Size')
+        if ($bytes -ge $MinMB * 1MB) {
+            $modified = $item.ExtendedProperty('System.DateModified')
+            [pscustomobject]@{ Item = $item; Name = [string]$item.ExtendedProperty('System.FileName'); Path = $path; Bytes = $bytes
+                               Modified = $(if ($modified) { ([datetime]$modified).ToLocalTime() } else { Get-Date }) }
+        }
+    }
+}
+# Copies a phone file to the PC, checks its size, then deletes it from the phone. Returns what happened.
+function Move-OffPhone($file, [string]$folder) {
+    $part = Join-Path $folder ([guid]::NewGuid().ToString('N'))   # own folder, so nothing is overwritten and a half copy is easy to spot
+    [void](New-Item -ItemType Directory -Path $part -Force)
+    $shell.Namespace($part).CopyHere($file.Item, 0x0614)   # no questions, no error pop-ups
+    $seen = -1; $since = Get-Date
+    while ($true) {   # the copy can still be running when CopyHere returns
+        $copy = Get-ChildItem -LiteralPath $part -File -Force | Select-Object -First 1
+        $size = if ($copy) { $copy.Length } else { 0 }
+        if ($size -eq $file.Bytes) { break }
+        if ($size -ne $seen) { $seen = $size; $since = Get-Date }
+        elseif (((Get-Date) - $since).TotalSeconds -ge 20) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($size -ne $file.Bytes) {
+        Remove-Item -LiteralPath $part -Recurse -Force
+        return "Kept on the phone: the copy was $(Format-Size $size), but the phone says the file is $(Format-Size $file.Bytes)."
+    }
+    $target = Join-Path $folder $copy.Name
+    for ($n = 1; Test-Path -LiteralPath $target; $n++) { $target = Join-Path $folder ("{0} ({1}){2}" -f $copy.BaseName, $n, $copy.Extension) }
+    Move-Item -LiteralPath $copy.FullName -Destination $target
+    if ((Get-Item -LiteralPath $target -Force).Length -ne $file.Bytes) { return "Kept on the phone: the copy couldn't be saved to $target." }
+    Remove-Item -LiteralPath $part -Force
+    $parent = $file.Item.Parent
+    $file.Item.InvokeVerb('delete')   # Windows asks once more here
+    for ($n = 0; $n -lt 20; $n++) {
+        if (-not ($parent.Items() | Where-Object { $_.Path -eq $file.Item.Path })) { return "Saved to $target and deleted from the phone." }
+        Start-Sleep -Milliseconds 500
+    }
+    "Saved to $target, but it's still on the phone."
+}
 function Clear-Folder([string]$p) {
     Get-ChildItem -LiteralPath $p -Force | Remove-Item -Recurse -Force
 }
-function Free-Bytes { (Get-PSDrive -Name $drives | Measure-Object Free -Sum).Sum }
+function Free-Bytes { if ($drives) { (Get-PSDrive -Name $drives | Measure-Object Free -Sum).Sum } else { 0 } }
 
 # ---------- choose drives ----------
-$disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')
+$shell = New-Object -ComObject Shell.Application
+$disks = @(Get-CimInstance Win32_LogicalDisk -Filter '(DriveType=3 OR DriveType=2) AND Size>0')
+$usbSticks = @($disks | Where-Object DriveType -eq 2 | ForEach-Object { $_.DeviceID.Substring(0, 1) })
+$phones = @($shell.Namespace(17).Items() | Where-Object { -not $_.IsFileSystem -and $_.Path -like '*\\?\*' })
+$phone = $null
 $letters = @($disks | ForEach-Object { $_.DeviceID.Substring(0, 1) })
 if (-not $Drive) {
     Write-Host 'Which drive do you want to check?' -ForegroundColor Cyan
     for ($n = 0; $n -lt $disks.Count; $n++) { Write-Host ("  {0}. {1} {2}  ({3} free of {4})" -f ($n + 1), $disks[$n].DeviceID, $disks[$n].VolumeName, (Format-Size $disks[$n].FreeSpace), (Format-Size $disks[$n].Size)) }
-    Write-Host '  A. All drives'
+    for ($n = 0; $n -lt $phones.Count; $n++) { Write-Host ("  {0}. {1}  (phone)" -f ($disks.Count + $n + 1), $phones[$n].Name) }
+    if (-not $phones) { Write-Host '     To check a phone, plug it in, unlock it, choose File transfer (iPhone: Trust), then open this again.' -ForegroundColor DarkGray }
+    Write-Host '  A. All drives (not phones)'
 }
 while ($true) {
     $pick = if ($Drive) { $Drive } else { Read-Host 'Number, letter, or Enter for all' }
     $pick = "$pick".Trim().TrimEnd(':', '\')
     $allDrives = $pick -in '', 'a', 'all'
     if ($allDrives) { $drives = $letters; break }
+    if ($pick -match '^\d{1,3}$' -and [int]$pick -gt $disks.Count -and [int]$pick -le $disks.Count + $phones.Count) { $phone = $phones[[int]$pick - $disks.Count - 1]; $drives = @(); break }
     if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $letters.Count) { $pick = $letters[[int]$pick - 1] }
     if ($pick -in $letters) { $drives = @($pick.ToUpper()); break }
     Write-Host "There is no drive '$pick'." -ForegroundColor Yellow
     if ($Drive) { return }
 }
 
-Write-Host "Scanning $(($drives | ForEach-Object { "${_}:" }) -join ', ')... (this can take a minute)" -ForegroundColor Cyan
+$where = if ($phone) { $phone.Name } else { ($drives | ForEach-Object { "${_}:" }) -join ', ' }
+Write-Host "Scanning $where... (this can take a minute)" -ForegroundColor Cyan
 
 # ---------- 1. caches and temp files ----------
 $caches = @(
@@ -140,22 +223,29 @@ foreach ($c in $caches) {
 
 # ---------- 2. Downloads ----------
 $dl = Join-Path $UserProfile 'Downloads'
-$now = Get-Date
 $dlFiles = if (Test-Chosen $dl) { Get-ChildItem -LiteralPath $dl -Recurse -File -Force | Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.Length -ge $MinMB * 1MB } }
 foreach ($f in $dlFiles) {
-    $age = ($now - $f.LastWriteTime).Days
-    $ext = $f.Extension.ToLower()
-    $why = $null
-    if ($ext -in '.iso', '.img') { $why = "Disk image, $age days old" }
-    elseif ($ext -in '.exe', '.msi', '.msix') { if ($age -ge $InstallerAgeDays) { $why = "Installer, $age days old" } }
-    elseif ($ext -in '.zip', '.rar', '.7z', '.gz', '.tgz', '.tar') {
-        $base = $f.BaseName -replace '\.tar$', ''
-        $extracted = Join-Path $f.DirectoryName $base
-        if (Test-Path -LiteralPath $extracted -PathType Container) { $why = "Archive already extracted to '$base'" }
-        elseif ($age -ge $ArchiveAgeDays) { $why = "Archive, $age days old" }
-    }
-    if (-not $why -and $f.Length -ge $BigFileMB * 1MB -and $age -ge $BigFileAgeDays) { $why = "Big file not changed in $age days" }
+    $why = Get-Reason $f.Name $f.Length $f.LastWriteTime $f.DirectoryName
     if ($why) { Add-Finding 'Downloads' $f.FullName.Substring($dl.Length + 1) 'recycle' $f.Length $why @($f.FullName) }
+}
+
+# ---------- other drives and phones ----------
+foreach ($d in $drives | Where-Object { "${_}:" -ne $env:SystemDrive }) {
+    foreach ($f in Get-UserFiles "${d}:\") {
+        $why = Get-Reason $f.Name $f.Length $f.LastWriteTime $f.DirectoryName
+        if (-not $why -or $f.FullName.StartsWith("$dl\", 'OrdinalIgnoreCase')) { continue }
+        if ($d -in $usbSticks) { Add-Finding 'USB' $f.FullName 'erase' $f.Length "$why. Deleted for good: USB sticks have no Recycle Bin." @($f.FullName) }
+        else { Add-Finding 'Files' $f.FullName 'recycle' $f.Length $why @($f.FullName) }
+    }
+}
+if ($phone) {
+    $phoneFiles = @(Get-PhoneFiles $phone.GetFolder '')
+    Write-Progress -Activity 'Reading the phone' -Completed
+    foreach ($f in $phoneFiles) {
+        $why = Get-Reason $f.Name $f.Bytes $f.Modified
+        if (-not $why) { $why = "Big file, $(((Get-Date) - $f.Modified).Days) days old" }
+        Add-Finding 'Phone' "$($f.Path)$($f.Name)" 'phone' $f.Bytes $why @() $null $false $f
+    }
 }
 
 # ---------- 3. Steam leftovers ----------
@@ -179,7 +269,6 @@ foreach ($lib in ($libs | Sort-Object -Unique | Where-Object { Test-Chosen $_ })
 }
 
 # ---------- 4. Recycle Bin ----------
-$shell = New-Object -ComObject Shell.Application
 $rbItems = @($shell.Namespace(10).Items())
 foreach ($bin in ($rbItems | Group-Object { $_.Path.Substring(0, 1) } | Where-Object { $_.Name -in $drives })) {
     $b = ($bin.Group | Measure-Object -Property Size -Sum).Sum
@@ -249,7 +338,9 @@ if ($ReportOnly) { Write-Host "Report only - nothing deleted." ; return }
 Add-Type -AssemblyName Microsoft.VisualBasic
 $before = Free-Bytes
 $yesAll = $false
-$recycled = $false
+$recycled = @()
+$saveTo = $null
+$offPhone = 0
 $i = 0
 foreach ($f in $list) {
     $i++
@@ -268,10 +359,20 @@ foreach ($f in $list) {
         Get-Process -Name $f.Proc | Stop-Process -Force
         Start-Sleep -Seconds 2
     }
+    if ($f.Kind -eq 'phone' -and -not $saveTo) {
+        $saveTo = Join-Path ([Environment]::GetFolderPath('MyPictures')) 'From phone'
+        $other = Read-Host "      Folder on this PC to save phone files in (Enter for $saveTo)"
+        if ($other) { $saveTo = $other.Trim('" ') }
+        [void](New-Item -ItemType Directory -Path $saveTo -Force)
+        if (-not (Test-Path -LiteralPath $saveTo -PathType Container)) { Write-Host "      Can't use that folder. Skipped." -ForegroundColor Yellow; $saveTo = $null; continue }
+        $saveTo = (Resolve-Path -LiteralPath $saveTo).ProviderPath
+    }
     switch ($f.Kind) {
+        'phone'      { $result = Move-OffPhone $f.Extra $saveTo; Write-Host "      $result"; if ($result -like '*deleted from the phone.') { $offPhone += $f.Bytes } }
+        'erase'      { $f.Paths | ForEach-Object { Remove-Item -LiteralPath $_ -Force } }
         'clear'      { $f.Paths | ForEach-Object { Clear-Folder $_ } }
         'remove'     { $f.Paths | ForEach-Object { Remove-Item -LiteralPath $_ -Recurse -Force } }
-        'recycle'    { $f.Paths | ForEach-Object { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_, 'OnlyErrorDialogs', 'SendToRecycleBin') }; $recycled = $true }
+        'recycle'    { $f.Paths | ForEach-Object { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_, 'OnlyErrorDialogs', 'SendToRecycleBin') }; $recycled += $f.Paths | ForEach-Object { $_.Substring(0, 1) } }
         'recyclebin' { Clear-RecycleBin -DriveLetter $f.Extra -Force }
         'hibernate'  { powercfg /h off }
         'service'    { sc.exe delete $f.Extra | Out-Null }
@@ -281,11 +382,11 @@ foreach ($f in $list) {
             else { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -Wait }
         }
     }
-    Write-Host '      Done.' -ForegroundColor Green
+    if ($f.Kind -ne 'phone') { Write-Host '      Done.' -ForegroundColor Green }
 }
 
 if ($recycled) {
-    if ((Read-Host "`nDownloads files went to the Recycle Bin. Empty it now to free the space? [y/N]") -match '^y') { Clear-RecycleBin -DriveLetter $dl.Substring(0, 1) -Force }
+    if ((Read-Host "`nFiles went to the Recycle Bin. Empty it now to free the space? [y/N]") -match '^y') { $recycled | Sort-Object -Unique | ForEach-Object { Clear-RecycleBin -DriveLetter $_ -Force } }
 }
-$freed = (Free-Bytes) - $before
-Write-Host ("`nFreed {0} on {1}." -f (Format-Size ([math]::Max($freed, 0))), (($drives | ForEach-Object { "${_}:" }) -join ', ')) -ForegroundColor Cyan
+$freed = if ($phone) { $offPhone } else { (Free-Bytes) - $before }
+Write-Host ("`nFreed {0} on {1}." -f (Format-Size ([math]::Max($freed, 0))), $where) -ForegroundColor Cyan
