@@ -9,7 +9,7 @@ It checks caches and temp files, old installers and archives in Downloads, aband
 Open `Disk Cleanup.exe`. It asks for admin, then runs `disk-cleanup.ps1` from the same folder.
 
 1. Pick a drive, or press Enter for all of them.
-2. Type an item's number to see what deleting it would do. Nothing is deleted at this step.
+2. Type an item's number to see what deleting it would do. Nothing is deleted at this step. Type `b` to go back and pick another drive.
 3. Press Enter to start cleaning. It asks about each item, and `w` shows what would happen.
 
 To only see the list, run it from an admin PowerShell:

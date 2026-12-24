@@ -36,6 +36,8 @@ param(
 $UnwantedApps = @('^Nero ', 'Nero AG', 'Eternity Backup', '^Java 8', 'Dropbox Redeem Launcher', 'AiPPT', '^Bonjour$')
 
 $ErrorActionPreference = 'SilentlyContinue'
+$options = @{} + $PSBoundParameters   # reused when going back to the drive question
+$options.Remove('Drive')
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $L = Join-Path $UserProfile 'AppData\Local'
 $R = Join-Path $UserProfile 'AppData\Roaming'
@@ -216,7 +218,11 @@ foreach ($a in $apps) {
 }
 
 # ---------- report ----------
-if ($findings.Count -eq 0) { Write-Host "Nothing found to clean up." -ForegroundColor Green; return }
+if ($findings.Count -eq 0) {
+    Write-Host "Nothing found to clean up." -ForegroundColor Green
+    if ((Read-Host "`nb to go back and pick another drive, Enter to finish") -match '^b') { & $PSCommandPath @options }
+    return
+}
 $list = @($findings | Sort-Object @{ e = { $_.Kind -eq 'uninstall' } }, @{ e = 'Bytes'; Descending = $true })
 Write-Host ""
 $i = 0
@@ -230,9 +236,10 @@ Write-Host ("`nTotal found: {0}" -f (Format-Size $total)) -ForegroundColor Cyan
 if (-not $isAdmin) { Write-Host "Not running as admin: items marked [needs admin] will be skipped." -ForegroundColor Yellow }
 $next = if ($ReportOnly) { 'finish' } else { 'start cleaning (asks about each one)' }
 while ($true) {
-    $ans = Read-Host "`nType a number to see what deleting it does, Enter to $next, or q to quit"
+    $ans = Read-Host "`nType a number to see what deleting it does, Enter to $next, b to go back and pick another drive, or q to quit"
     if (-not $ans) { break }
     if ($ans -match '^q') { return }
+    if ($ans -match '^b') { & $PSCommandPath @options; return }
     if ($ans -match '^\d{1,4}$' -and [int]$ans -ge 1 -and [int]$ans -le $list.Count) { Show-WhatHappens $list[[int]$ans - 1] | Out-Host }
     else { Write-Host "Pick a number from 1 to $($list.Count)." -ForegroundColor Yellow }
 }
