@@ -115,7 +115,7 @@ function Get-UserFiles([IO.DirectoryInfo]$folder, [bool]$top = $true) {
     }
 }
 function Get-PhoneFiles($folder, [string]$path) {
-    Write-Progress -Activity 'Reading the phone' -Status "$path"
+    Write-Progress -Activity 'Reading the phone' -Status "Folder: $path"
     foreach ($item in $folder.Items()) {
         if ($item.IsFolder) {
             if ($item.Name -notmatch '^(Android$|\.)') { Get-PhoneFiles $item.GetFolder "$path$($item.Name)\" }
