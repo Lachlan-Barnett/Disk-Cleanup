@@ -8,16 +8,18 @@
     ... -Drive D             scan one drive without being asked (-Drive All for every drive)
 
   What it looks for:
-    - Caches and temp files (Windows, NVIDIA, browsers, Discord, Spotify, npm, pip, old installers)
-    - Downloads, other drives, USB sticks and phones: disk images, old installers, archives you already
-      extracted, big files untouched for months. On a phone, every file over -MinMB is listed.
-    - Abandoned Steam downloads, the Recycle Bin, the hibernation file
+    - Caches and temp files (Windows, NVIDIA, browsers, Discord, Spotify, npm, pip)
+    - Downloads, other drives, USB sticks and phones: disk images, archives you already extracted,
+      big files untouched for months. On a phone, every file over -MinMB is listed.
+      Installers are never listed.
+    - Abandoned Steam downloads, the Recycle Bin
     - Services pointing at programs that no longer exist
     - Programs on the "unwanted" list below
 
   Safety:
-    - Nothing is deleted without a "y".
+    - Nothing is deleted without a "y", or Enter after picking several items by number.
     - Type an item's number in the list to see what deleting it would do.
+    - Type several numbers (2 3 5) to delete only those items.
     - Files from Downloads and other drives go to the Recycle Bin (you're offered to empty it at the end).
     - USB sticks have no Recycle Bin, so files there are deleted for good. The list says so.
     - Phone files are copied to this PC and checked before they're deleted from the phone.
@@ -27,7 +29,6 @@
 param(
     [switch]$ReportOnly,
     [double]$MinMB = 50,
-    [int]$InstallerAgeDays = 30,
     [int]$ArchiveAgeDays = 90,
     [int]$BigFileAgeDays = 180,
     [double]$BigFileMB = 500,
@@ -36,10 +37,10 @@ param(
 )
 
 # Programs to offer for uninstall (matched against name or publisher). Edit as you like.
-$UnwantedApps = @('^Nero ', 'Nero AG', 'Eternity Backup', '^Java 8', 'Dropbox Redeem Launcher', 'AiPPT', '^Bonjour$')
+$UnwantedApps = @('^Nero ', 'Nero AG', 'Eternity Backup', 'Dropbox Redeem Launcher', 'AiPPT', '^Bonjour$')
 
-# Folders on other drives that belong to Windows, programs or games. Edit as you like.
-$SkipFolders = '^(Windows|Program Files.*|ProgramData|WindowsApps|SteamLibrary|steamapps|Epic Games|XboxGames|CurseForge|AppData|Portable.*|node_modules|Recovery|System Volume Information|\$.*|\..*)$'
+# Folders on other drives that belong to Windows, programs or games, or that you keep on purpose. Edit as you like.
+$SkipFolders = '^(Installers|Windows|Program Files.*|ProgramData|WindowsApps|SteamLibrary|steamapps|Epic Games|XboxGames|CurseForge|AppData|Portable.*|node_modules|Recovery|System Volume Information|\$.*|\..*)$'
 
 $ErrorActionPreference = 'SilentlyContinue'
 $options = @{} + $PSBoundParameters   # reused when going back to the drive question
@@ -67,6 +68,14 @@ function Add-Finding($category, $name, $kind, $bytes, $note, [string[]]$paths = 
         Paths = $paths; Proc = $proc; Admin = $admin; Extra = $extra
     })
 }
+# Shows the folder being read on one line that keeps changing. An empty path clears the line.
+function Show-Reading([string]$path) {
+    if ([Console]::IsOutputRedirected) { return }
+    $width = [Console]::WindowWidth - 1
+    $text = if ($path) { "Reading: $path" } else { '' }
+    if ($text.Length -gt $width) { $text = $text.Substring(0, $width - 3) + '...' }
+    Write-Host ("`r" + $text.PadRight($width) + "`r") -NoNewline -ForegroundColor DarkGray
+}
 function Resolve-Paths([string[]]$patterns) {
     foreach ($p in $patterns) { Get-Item -Path $p -Force | Where-Object PSIsContainer | ForEach-Object FullName | Where-Object { Test-Chosen $_ } }
 }
@@ -81,7 +90,6 @@ function Show-WhatHappens($f) {
         'phone'      { '  - The file is copied to a folder on this PC and checked, then deleted from the phone.'; "  - If the copy isn't complete, the file stays on the phone." }
         'recyclebin' { "  - Everything in the Recycle Bin on $($f.Extra): is gone for good. Biggest items:"
                        $rbItems | Where-Object { $_.Path.Substring(0, 1) -eq $f.Extra } | Sort-Object Size -Descending | Select-Object -First 5 | ForEach-Object { "      $($_.Name) ($(Format-Size $_.Size))" } }
-        'hibernate'  { '  - Windows turns hibernation off and removes the file. Your own files are not touched.' }
         'service'    { "  - Windows forgets the service '$($f.Extra)'. No files are deleted. There is no undo." }
         'uninstall'  { "  - The program's own uninstaller opens. You can still cancel there." }
     }
@@ -93,12 +101,26 @@ function Show-WhatHappens($f) {
         if (Test-Path -LiteralPath $p -PathType Leaf) { "      $p" } else { "      $p ($count files, $(Format-Size (Get-Bytes @($p))))" }
     }
 }
+# Turns "2 3 5" or "2, 3, 5" into numbers. Returns nothing if any of them isn't in the list.
+function Get-Picks([string]$text, [int]$count) {
+    if ($text -notmatch '^\s*\d{1,4}([\s,]+\d{1,4})*[\s,]*$') { return }
+    $numbers = @([regex]::Matches($text, '\d+') | ForEach-Object { [int]$_.Value } | Select-Object -Unique)
+    if (@($numbers | Where-Object { $_ -lt 1 -or $_ -gt $count }).Count -eq 0) { $numbers }
+}
+function Show-Items([int[]]$numbers) {
+    foreach ($n in $numbers) {
+        $f = $list[$n - 1]
+        $flag = if ($f.Admin -and -not $isAdmin) { ' [needs admin]' } else { '' }
+        '{0,3}. {1,-9} {2,9}  {3}{4}' -f $n, $f.Category, (Format-Size $f.Bytes), $f.Name, $flag
+    }
+}
+function Test-Installer([string]$name) { $name -match '\.(exe|msi|msix|msixbundle|appx|appxbundle|apk|apks|apkm|xapk)$' }
 function Get-Reason([string]$name, [double]$bytes, [datetime]$modified, [string]$folder) {
+    if (Test-Installer $name) { return }
     $age = ((Get-Date) - $modified).Days
     $ext = [IO.Path]::GetExtension($name).ToLower()
     if ($ext -in '.iso', '.img') { return "Disk image, $age days old" }
-    if ($ext -in '.exe', '.msi', '.msix', '.apk') { if ($age -ge $InstallerAgeDays) { return "Installer, $age days old" } }
-    elseif ($ext -in '.zip', '.rar', '.7z', '.gz', '.tgz', '.tar') {
+    if ($ext -in '.zip', '.rar', '.7z', '.gz', '.tgz', '.tar') {
         $base = [IO.Path]::GetFileNameWithoutExtension($name) -replace '\.tar$', ''
         if ($folder -and (Test-Path -LiteralPath (Join-Path $folder $base) -PathType Container)) { return "Archive already extracted to '$base'" }
         if ($age -ge $ArchiveAgeDays) { return "Archive, $age days old" }
@@ -106,6 +128,7 @@ function Get-Reason([string]$name, [double]$bytes, [datetime]$modified, [string]
     if ($bytes -ge $BigFileMB * 1MB -and $age -ge $BigFileAgeDays) { "Big file not changed in $age days" }
 }
 function Get-UserFiles([IO.DirectoryInfo]$folder, [bool]$top = $true) {
+    Show-Reading $folder.FullName
     try { $files = $folder.GetFiles(); $subs = $folder.GetDirectories() } catch { return }
     # .dll files or an uninstaller mean an installed program, and .git means a code project
     if (-not $top -and (($files | Where-Object { $_.Extension -eq '.dll' -or $_.Name -like 'unins*.exe' }) -or $subs.Name -contains '.git')) { return }
@@ -115,7 +138,7 @@ function Get-UserFiles([IO.DirectoryInfo]$folder, [bool]$top = $true) {
     }
 }
 function Get-PhoneFiles($folder, [string]$path) {
-    Write-Progress -Activity 'Reading the phone' -Status "Folder: $path"
+    Show-Reading "$($phone.Name)\$path"
     foreach ($item in $folder.Items()) {
         if ($item.IsFolder) {
             if ($item.Name -notmatch '^(Android$|\.)') { Get-PhoneFiles $item.GetFolder "$path$($item.Name)\" }
@@ -163,6 +186,9 @@ function Move-OffPhone($file, [string]$folder) {
 function Clear-Folder([string]$p) {
     Get-ChildItem -LiteralPath $p -Force | Remove-Item -Recurse -Force
 }
+function Invoke-NextDrive {
+    if ((Read-Host "`nType b to pick another drive or phone, or press Enter to finish") -match '^b') { & $PSCommandPath @options }
+}
 function Free-Bytes { if ($drives) { (Get-PSDrive -Name $drives | Measure-Object Free -Sum).Sum } else { 0 } }
 
 # ---------- choose drives ----------
@@ -202,9 +228,6 @@ $caches = @(
     @{ N = 'Windows error reports';          P = @('C:\ProgramData\Microsoft\Windows\WER\ReportArchive', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue'); A = $true; T = 'Only useful for working out why a program crashed.' }
     @{ N = 'NVIDIA shader cache';            P = @("$L\NVIDIA\DXCache", "$L\NVIDIA\GLCache", "$UserProfile\AppData\LocalLow\NVIDIA\PerDriverVersion\DXCache"); T = 'Games rebuild it; first launch of each game may stutter. Close games first.' }
     @{ N = 'DirectX shader cache';           P = @("$L\D3DSCache"); T = 'Games rebuild it; the first launch of each game may stutter.' }
-    @{ N = 'NVIDIA driver installer cache';  P = @('C:\ProgramData\NVIDIA Corporation\Downloader'); A = $true; T = 'Old driver installers. The driver you use now stays installed.' }
-    @{ N = 'AMD driver installer leftovers'; P = @('C:\AMD'); A = $true; T = 'Extracted copies of old AMD driver installers.' }
-    @{ N = 'Old installer leftovers (SquirrelTemp)'; P = @("$L\SquirrelTemp"); T = 'Left over from app installs and updates. The apps stay installed.' }
     @{ N = 'Chrome cache';                   P = @("$L\Google\Chrome\User Data\*\Cache", "$L\Google\Chrome\User Data\*\Code Cache"); Pr = 'chrome'; T = 'Saved copies of website files. Passwords, bookmarks, history and logins are kept. Sites load a bit slower the first time.' }
     @{ N = 'Edge cache';                     P = @("$L\Microsoft\Edge\User Data\*\Cache", "$L\Microsoft\Edge\User Data\*\Code Cache"); Pr = 'msedge'; T = 'Saved copies of website files. Passwords, bookmarks, history and logins are kept. Sites load a bit slower the first time.' }
     @{ N = 'Opera GX cache';                 P = @("$L\Opera Software\Opera GX Stable\Cache", "$L\Opera Software\Opera GX Stable\*\Cache", "$R\Opera Software\Opera GX Stable\Code Cache"); Pr = 'opera'; T = 'Saved copies of website files. Passwords, bookmarks, history and logins are kept. Sites load a bit slower the first time.' }
@@ -217,13 +240,14 @@ $caches = @(
 foreach ($c in $caches) {
     $paths = @(Resolve-Paths $c.P)
     if (-not $paths) { continue }
-    $b = Get-Bytes $paths
+    $b = 0
+    foreach ($p in $paths) { Show-Reading $p; $b += Get-Bytes @($p) }
     if ($b -ge $MinMB * 1MB) { Add-Finding 'Cache' $c.N 'clear' $b $c.T $paths $c.Pr ([bool]$c.A) }
 }
 
 # ---------- 2. Downloads ----------
 $dl = Join-Path $UserProfile 'Downloads'
-$dlFiles = if (Test-Chosen $dl) { Get-ChildItem -LiteralPath $dl -Recurse -File -Force | Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.Length -ge $MinMB * 1MB } }
+$dlFiles = if (Test-Chosen $dl) { Get-ChildItem -LiteralPath $dl -Recurse -File -Force | ForEach-Object { if ($_.DirectoryName -ne $reading) { $reading = $_.DirectoryName; Show-Reading $reading }; $_ } | Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.Length -ge $MinMB * 1MB } }
 foreach ($f in $dlFiles) {
     $why = Get-Reason $f.Name $f.Length $f.LastWriteTime $f.DirectoryName
     if ($why) { Add-Finding 'Downloads' $f.FullName.Substring($dl.Length + 1) 'recycle' $f.Length $why @($f.FullName) }
@@ -240,8 +264,8 @@ foreach ($d in $drives | Where-Object { "${_}:" -ne $env:SystemDrive }) {
 }
 if ($phone) {
     $phoneFiles = @(Get-PhoneFiles $phone.GetFolder '')
-    Write-Progress -Activity 'Reading the phone' -Completed
     foreach ($f in $phoneFiles) {
+        if (Test-Installer $f.Name) { continue }
         $why = Get-Reason $f.Name $f.Bytes $f.Modified
         if (-not $why) { $why = "Big file, $(((Get-Date) - $f.Modified).Days) days old" }
         Add-Finding 'Phone' "$($f.Path)$($f.Name)" 'phone' $f.Bytes $why @() $null $false $f
@@ -258,6 +282,7 @@ foreach ($vdf in 'C:\Steam\steamapps\libraryfolders.vdf', 'C:\Program Files (x86
 }
 foreach ($lib in ($libs | Sort-Object -Unique | Where-Object { Test-Chosen $_ })) {
     $sa = Join-Path $lib 'steamapps'
+    Show-Reading $sa
     Get-ChildItem -LiteralPath (Join-Path $sa 'downloading') -Directory | ForEach-Object {
         if (-not (Test-Path (Join-Path $sa "appmanifest_$($_.Name).acf"))) {
             $b = Get-Bytes @($_.FullName)
@@ -275,15 +300,7 @@ foreach ($bin in ($rbItems | Group-Object { $_.Path.Substring(0, 1) } | Where-Ob
     Add-Finding 'System' "Recycle Bin on $($bin.Name): ($($bin.Count) items)" 'recyclebin' $b 'Permanently deletes what is already in the bin.' @() $null $false $bin.Name
 }
 
-# ---------- 5. Hibernation file ----------
-$hib = if (Test-Chosen 'C:\') { Get-ChildItem 'C:\' -Force -File -Filter 'hiberfil.sys' }   # Get-Item is denied on this file without admin
-if ($hib) {
-    $fast = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power').HiberbootEnabled
-    $note = if ($fast -eq 1) { 'Also turns off Fast Startup. Sleep still works. Undo: powercfg /h on' } else { 'Removes the Hibernate option. Sleep still works. Undo: powercfg /h on' }
-    Add-Finding 'System' 'Hibernation file (C:\hiberfil.sys)' 'hibernate' $hib.Length $note @() $null $true
-}
-
-# ---------- 6. Broken services ----------
+# ---------- 5. Broken services ----------
 foreach ($s in Get-CimInstance Win32_Service) {
     $pn = [Environment]::ExpandEnvironmentVariables([string]$s.PathName)
     if (-not $pn) { continue }
@@ -296,7 +313,7 @@ foreach ($s in Get-CimInstance Win32_Service) {
     }
 }
 
-# ---------- 7. Unwanted programs ----------
+# ---------- 6. Unwanted programs ----------
 $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
 $apps = Get-ItemProperty $keys | Where-Object { $_.UninstallString -and $_.DisplayName } | Where-Object {
     $a = $_; ($UnwantedApps | Where-Object { $a.DisplayName -match $_ -or $a.Publisher -match $_ }).Count -gt 0 -and (Test-Chosen "$($a.InstallLocation.Trim('"'))C")   # no install folder recorded: treat as C:
@@ -307,37 +324,43 @@ foreach ($a in $apps) {
 }
 
 # ---------- report ----------
+Show-Reading ''
 if ($findings.Count -eq 0) {
     Write-Host "Nothing found to clean up." -ForegroundColor Green
-    if ((Read-Host "`nb to go back and pick another drive, Enter to finish") -match '^b') { & $PSCommandPath @options }
+    Invoke-NextDrive
     return
 }
 $list = @($findings | Sort-Object @{ e = { $_.Kind -eq 'uninstall' } }, @{ e = 'Bytes'; Descending = $true })
 Write-Host ""
-$i = 0
-$list | ForEach-Object {
-    $i++
-    $flag = if ($_.Admin -and -not $isAdmin) { ' [needs admin]' } else { '' }
-    '{0,3}. {1,-9} {2,9}  {3}{4}' -f $i, $_.Category, (Format-Size $_.Bytes), $_.Name, $flag
-}
+Show-Items (1..$list.Count) | Out-Host
 $total = ($list | Measure-Object Bytes -Sum).Sum
 Write-Host ("`nTotal found: {0}" -f (Format-Size $total)) -ForegroundColor Cyan
 if (-not $isAdmin) { Write-Host "Not running as admin: items marked [needs admin] will be skipped." -ForegroundColor Yellow }
 $next = if ($ReportOnly) { 'finish' } else { 'start cleaning (asks about each one)' }
+$yesAll = $false
 while ($true) {
-    $ans = Read-Host "`nType a number to see what deleting it does, Enter to $next, b to go back and pick another drive, or q to quit"
+    $ans = Read-Host "`nType a number to see what deleting it does, several (2 3 5) to pick only those, Enter to $next, b to go back and pick another drive, or q to quit"
     if (-not $ans) { break }
     if ($ans -match '^q') { return }
     if ($ans -match '^b') { & $PSCommandPath @options; return }
-    if ($ans -match '^\d{1,4}$' -and [int]$ans -ge 1 -and [int]$ans -le $list.Count) { Show-WhatHappens $list[[int]$ans - 1] | Out-Host }
-    else { Write-Host "Pick a number from 1 to $($list.Count)." -ForegroundColor Yellow }
+    $picks = @(Get-Picks $ans $list.Count)
+    if (-not $picks) { Write-Host "Pick numbers from 1 to $($list.Count)." -ForegroundColor Yellow; continue }
+    $picked = @($picks | ForEach-Object { $list[$_ - 1] })
+    if ($picks.Count -eq 1) { Show-WhatHappens $picked[0] | Out-Host; continue }
+    Write-Host ("`nYou picked {0} items ({1}):" -f $picks.Count, (Format-Size ($picked | Measure-Object Bytes -Sum).Sum)) -ForegroundColor Cyan
+    Show-Items $picks | Out-Host
+    $enter = if ($ReportOnly) { 'finish' } else { 'delete only these' }
+    do {
+        $ans = Read-Host "`nw to see what will happen, Enter to $enter, or b to go back to the list"
+        if ($ans -match '^w') { $picked | ForEach-Object { Show-WhatHappens $_ } | Out-Host }
+    } while ($ans -and $ans -notmatch '^b')
+    if (-not $ans) { $list = $picked; $yesAll = $true; break }
 }
 if ($ReportOnly) { Write-Host "Report only - nothing deleted." ; return }
 
 # ---------- ask and delete ----------
 Add-Type -AssemblyName Microsoft.VisualBasic
 $before = Free-Bytes
-$yesAll = $false
 $recycled = @()
 $saveTo = $null
 $offPhone = 0
@@ -351,11 +374,11 @@ foreach ($f in $list) {
         while (($ans = Read-Host '      Delete? [y]es / [n]o / [w]hat happens / [a]ll remaining / [q]uit') -match '^w') { Show-WhatHappens $f | Out-Host }
         if ($ans -match '^q') { break }
         if ($ans -match '^a') { $yesAll = $true }
-        elseif ($ans -notmatch '^y') { continue }
+        elseif ("$ans" -notmatch '^y') { continue }
     }
     if ($f.Proc -and (Get-Process -Name $f.Proc)) {
         $c = Read-Host "      $($f.Proc) is running. Close it now? [y/N]"
-        if ($c -notmatch '^y') { Write-Host '      Skipped.' -ForegroundColor Yellow; continue }
+        if ("$c" -notmatch '^y') { Write-Host '      Skipped.' -ForegroundColor Yellow; continue }
         Get-Process -Name $f.Proc | Stop-Process -Force
         Start-Sleep -Seconds 2
     }
@@ -374,7 +397,6 @@ foreach ($f in $list) {
         'remove'     { $f.Paths | ForEach-Object { Remove-Item -LiteralPath $_ -Recurse -Force } }
         'recycle'    { $f.Paths | ForEach-Object { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_, 'OnlyErrorDialogs', 'SendToRecycleBin') }; $recycled += $f.Paths | ForEach-Object { $_.Substring(0, 1) } }
         'recyclebin' { Clear-RecycleBin -DriveLetter $f.Extra -Force }
-        'hibernate'  { powercfg /h off }
         'service'    { sc.exe delete $f.Extra | Out-Null }
         'uninstall'  {
             $cmd = $f.Extra
@@ -390,3 +412,4 @@ if ($recycled) {
 }
 $freed = if ($phone) { $offPhone } else { (Free-Bytes) - $before }
 Write-Host ("`nFreed {0} on {1}." -f (Format-Size ([math]::Max($freed, 0))), $where) -ForegroundColor Cyan
+Invoke-NextDrive
